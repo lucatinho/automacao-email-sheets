@@ -10,37 +10,38 @@ from email.parser import BytesParser
 from bs4 import BeautifulSoup
 
 # Escopos
-SCOPES_GMAIL = ['https://www.googleapis.com/auth/gmail.readonly']
+SCOPES_GMAIL = ['https://www.googleapis.com/auth/gmail.modify']
 SCOPES_SHEETS = ["https://www.googleapis.com/auth/spreadsheets"]
 
-# Pastas
+# Configuração Gmail
+SERVICE_ACCOUNT_FILE_GMAIL = "../auth/token.json"
 SAVE_DIR = "../data/eml_attachments"
 os.makedirs(SAVE_DIR, exist_ok=True)
 
 # Configuração da planilha
-SERVICE_ACCOUNT_FILE = "../auth/service_account.json"  # credenciais service account
+SERVICE_ACCOUNT_FILE_SHEETS = "../auth/service_account.json"  # credenciais service account
 SPREADSHEET_ID = "1xKlt8Urn4yuUR5hYuC5Dax89US84d7IGmxRi8DeGQtc"  # pegue da URL do Google Sheets
 RANGE_NAME = "Página1!A:C"  # ajuste para a aba/colunas
 
 
 def authenticate_gmail():
     creds = None
-    if os.path.exists('../auth/token.json'):
-        creds = Credentials.from_authorized_user_file('../auth/token.json', SCOPES_GMAIL)
+    if os.path.exists(SERVICE_ACCOUNT_FILE_GMAIL):
+        creds = Credentials.from_authorized_user_file(SERVICE_ACCOUNT_FILE_GMAIL, SCOPES_GMAIL)
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
         else:
             flow = InstalledAppFlow.from_client_secrets_file('../auth/credentials.json', SCOPES_GMAIL)
             creds = flow.run_local_server(port=0)
-        with open('../auth/token.json', 'w') as token:
+        with open(SERVICE_ACCOUNT_FILE_GMAIL, 'w') as token:
             token.write(creds.to_json())
     return creds
 
 
 def authenticate_sheets():
     creds = service_account.Credentials.from_service_account_file(
-        SERVICE_ACCOUNT_FILE, scopes=SCOPES_SHEETS)
+        SERVICE_ACCOUNT_FILE_SHEETS, scopes=SCOPES_SHEETS)
     return build('sheets', 'v4', credentials=creds)
 
 
@@ -126,12 +127,37 @@ def write_to_sheets(rows):
     print(f"{result.get('updates').get('updatedCells')} células atualizadas no Google Sheets.")
 
 
+def create_label(service, label_name="processed_eml"):
+    labels = service.users().labels().list(userId='me').execute().get('labels', [])
+    for l in labels:
+        if l['name'] == label_name:
+            return l['id']  # já existe
+    label_body = {
+        "name": label_name,
+        "labelListVisibility": "labelShow",
+        "messageListVisibility": "show"
+    }
+    label = service.users().labels().create(userId='me', body=label_body).execute()
+    return label['id']
+
+
+def add_label(service, msg_id, label_id):
+    service.users().messages().modify(
+        userId='me',
+        id=msg_id,
+        body={'addLabelIds': [label_id]}
+    ).execute()
+
+
 def main():
     creds = authenticate_gmail()
     gmail_service = build('gmail', 'v1', credentials=creds)
 
+    # cria ou pega o ID da label "processed_eml"
+    label_id = create_label(gmail_service, "processed_eml")
+
     # buscar emails não lidos com anexos .eml
-    query = 'has:attachment filename:eml is:unread'
+    query = 'has:attachment filename:eml -label:processed_eml is:unread'
     msgs = search_messages(gmail_service, query)
     print(f"Encontradas {len(msgs)} mensagens com anexos .eml")
 
@@ -148,8 +174,11 @@ def main():
                     fields.get('peso', '')
                 ])
 
+        os.remove(f)
+
     if rows:
         write_to_sheets(rows)
+        add_label(gmail_service, m['id'], label_id)
         print(f"Enviados {len(rows)} registros para a planilha.")
     else:
         print("Nenhum dado válido encontrado.")
