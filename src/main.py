@@ -1,33 +1,47 @@
 from __future__ import print_function
-import os, base64, re, csv
+import os, base64, re
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
+from google.oauth2 import service_account
 from email import policy
 from email.parser import BytesParser
 from bs4 import BeautifulSoup
 
-# Escopo necessário para ler mensagens + anexos
-SCOPES = ['https://www.googleapis.com/auth/gmail.readonly']
+# Escopos
+SCOPES_GMAIL = ['https://www.googleapis.com/auth/gmail.readonly']
+SCOPES_SHEETS = ["https://www.googleapis.com/auth/spreadsheets"]
 
+# Pastas
 SAVE_DIR = "../data/eml_attachments"
 os.makedirs(SAVE_DIR, exist_ok=True)
 
+# Configuração da planilha
+SERVICE_ACCOUNT_FILE = "../auth/service_account.json"  # credenciais service account
+SPREADSHEET_ID = "1xKlt8Urn4yuUR5hYuC5Dax89US84d7IGmxRi8DeGQtc"  # pegue da URL do Google Sheets
+RANGE_NAME = "Página1!A:C"  # ajuste para a aba/colunas
 
-def authenticate():
+
+def authenticate_gmail():
     creds = None
     if os.path.exists('../auth/token.json'):
-        creds = Credentials.from_authorized_user_file('../auth/token.json', SCOPES)
+        creds = Credentials.from_authorized_user_file('../auth/token.json', SCOPES_GMAIL)
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
         else:
-            flow = InstalledAppFlow.from_client_secrets_file('../auth/credentials.json', SCOPES)
+            flow = InstalledAppFlow.from_client_secrets_file('../auth/credentials.json', SCOPES_GMAIL)
             creds = flow.run_local_server(port=0)
         with open('../auth/token.json', 'w') as token:
             token.write(creds.to_json())
     return creds
+
+
+def authenticate_sheets():
+    creds = service_account.Credentials.from_service_account_file(
+        SERVICE_ACCOUNT_FILE, scopes=SCOPES_SHEETS)
+    return build('sheets', 'v4', credentials=creds)
 
 
 def search_messages(service, query):
@@ -36,7 +50,6 @@ def search_messages(service, query):
 
 
 def download_eml_attachments(service, msg_id):
-    """Baixa anexos .eml de um email específico"""
     msg = service.users().messages().get(userId='me', id=msg_id, format='full').execute()
     parts = msg['payload'].get('parts', [])
     saved_files = []
@@ -54,7 +67,6 @@ def download_eml_attachments(service, msg_id):
                     with open(filepath, 'wb') as f:
                         f.write(data)
                     saved_files.append(filepath)
-            # partes aninhadas
             if 'parts' in part:
                 walk_parts(part['parts'])
 
@@ -90,44 +102,57 @@ def extract_text_from_eml(path):
 
 def parse_fields(text):
     out = {}
-    m = re.search(r'(?:Pedido|Order)\s*[:#]?\s*(\d{3,12})', text, re.I)
+    m = re.search(r'Nome\s*[:\-]?\s*(.+)', text, re.I)
     if m:
-        out['order_number'] = m.group(1)
+        out['nome'] = m.group(1).strip()
     m = re.search(r'(\d{1,2}/\d{1,2}/\d{4})', text)
     if m:
-        out['date_found'] = m.group(1)
-    m = re.search(r'R\$[\s]*[\d\.,]+', text)
+        out['data'] = m.group(1)
+    m = re.search(r'Peso\s*[:\-]?\s*([\d\.,]+)', text, re.I)
     if m:
-        out['value'] = m.group(0)
+        out['peso'] = m.group(1)
     return out
 
 
+def write_to_sheets(rows):
+    service = authenticate_sheets()
+    body = {"values": rows}
+    result = service.spreadsheets().values().append(
+        spreadsheetId=SPREADSHEET_ID,
+        range=RANGE_NAME,
+        valueInputOption="RAW",
+        body=body
+    ).execute()
+    print(f"{result.get('updates').get('updatedCells')} células atualizadas no Google Sheets.")
+
+
 def main():
-    creds = authenticate()
-    service = build('gmail', 'v1', credentials=creds)
+    creds = authenticate_gmail()
+    gmail_service = build('gmail', 'v1', credentials=creds)
 
-    # buscar emails não lidos que contenham anexos .eml
+    # buscar emails não lidos com anexos .eml
     query = 'has:attachment filename:eml is:unread'
-    msgs = search_messages(service, query)
-    print(msgs)
+    msgs = search_messages(gmail_service, query)
+    print(f"Encontradas {len(msgs)} mensagens com anexos .eml")
 
-    results = []
+    rows = []
     for m in msgs:
-        files = download_eml_attachments(service, m['id'])
+        files = download_eml_attachments(gmail_service, m['id'])
         for f in files:
             data = extract_text_from_eml(f)
             fields = parse_fields(data['body'])
-            row = {**data, **fields}
-            results.append(row)
+            if fields:
+                rows.append([
+                    fields.get('nome', ''),
+                    fields.get('data', ''),
+                    fields.get('peso', '')
+                ])
 
-    keys = ['path', 'subject', 'from', 'date', 'order_number', 'date_found', 'value']
-    with open('extracted.csv', 'w', newline='', encoding='utf-8') as cf:
-        writer = csv.DictWriter(cf, fieldnames=keys)
-        writer.writeheader()
-        for r in results:
-            writer.writerow({k: r.get(k, '') for k in keys})
-
-    print(f"Baixados e processados {len(results)} anexos .eml.")
+    if rows:
+        write_to_sheets(rows)
+        print(f"Enviados {len(rows)} registros para a planilha.")
+    else:
+        print("Nenhum dado válido encontrado.")
 
 
 if __name__ == '__main__':
